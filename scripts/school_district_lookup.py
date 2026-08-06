@@ -125,15 +125,36 @@ def lookup_attendance_zone(lat: float, lon: float, state: str | None = None) -> 
             continue
         # A point can sit in several zones (elementary + middle + high). Return
         # them keyed by level so callers can pick the one they care about.
+        # When multiple zones overlap at the same level, prefer:
+        #   1. neighborhood (openEnroll=0) over magnet (openEnroll=1)
+        #   2. among same enrollment type, smaller area (more specific zone)
+        # The SABS grade-span splits create two polygons per school (PK and
+        # K-6); the PK zone is often larger and bleeds into neighbors.
         out = {}
+        areas = {}
         for _, r in hits.iterrows():
-            out[str(r.get('level') or '?')] = {
+            lvl = str(r.get('level') or '?')
+            is_open = str(r.get('openEnroll', 0)) == '1'
+            area = r.geometry.area
+            entry = {
                 'school': r.get('schnam', ''),
                 'ncessch': r.get('ncessch', ''),
                 'leaid': r.get('leaid', ''),
                 'grades': f"{r.get('gslo', '?')}-{r.get('gshi', '?')}",
                 'open_enroll': r.get('openEnroll'),
             }
+            existing = out.get(lvl)
+            if existing is None:
+                out[lvl] = entry
+                areas[lvl] = (is_open, area)
+            else:
+                prev_open, prev_area = areas[lvl]
+                if prev_open and not is_open:
+                    out[lvl] = entry
+                    areas[lvl] = (is_open, area)
+                elif prev_open == is_open and area < prev_area:
+                    out[lvl] = entry
+                    areas[lvl] = (is_open, area)
         return {'status': 'assigned', 'zones': out}
 
     return {'status': 'unzoned',
