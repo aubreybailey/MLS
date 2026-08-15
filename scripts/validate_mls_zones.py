@@ -89,22 +89,16 @@ def _knn(lat, lon, train_samples, k=5, max_miles=1.0):
 
 def _knn_confidence(lat, lon, schools, train_samples,
                     k=5, max_miles=1.0):
-    """k-NN with confidence score.
+    """k-NN with confidence = vote agreement fraction.
 
-    Returns (ncessch, confidence) where confidence combines:
-      - agreement: fraction of k neighbors that agree (0-1)
-      - proximity: how close the nearest agreeing sample is (exp decay)
-      - density: how many samples are within radius (log scale)
-
-    confidence = agreement × proximity × density_factor
-    """
+    Returns (ncessch, confidence) where confidence is votes_for_winner / k.
+    Monotonic with accuracy: 0.6 → 50%, 0.8 → 77%, 1.0 → 96%."""
     scored = []
     for slat, slon, snc in train_samples:
         d = _haversine(lat, lon, slat, slon)
         if d <= max_miles:
             scored.append((d, snc))
     if not scored:
-        # Fall back to Voronoi
         return _nearest_school(lat, lon, schools), 0.0
 
     scored.sort()
@@ -115,14 +109,7 @@ def _knn_confidence(lat, lon, schools, train_samples,
     best_nc = max(votes, key=votes.get)
 
     agreement = votes[best_nc] / len(neighbors)
-
-    nearest_agree = next(d for d, nc in scored if nc == best_nc)
-    proximity = math.exp(-nearest_agree / 0.3)
-
-    density = min(1.0, math.log1p(len(scored)) / math.log1p(20))
-
-    confidence = agreement * proximity * density
-    return best_nc, round(confidence, 3)
+    return best_nc, round(agreement, 3)
 
 
 def _spatial_discord(samples):
@@ -310,9 +297,8 @@ def main():
                for bk in ('5-15', '16-50', '51-100', '101+')}
     per_district = []
 
-    # For confidence calibration
-    conf_bins = {f"{lo:.1f}-{lo+0.1:.1f}": [0, 0]
-                 for lo in [i/10 for i in range(10)]}
+    # Track accuracy by discrete agreement level
+    agree_levels = {a: [0, 0] for a in [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]}
 
     for leaid, samples in testable.items():
         schools = schools_by_district[leaid]
@@ -355,13 +341,12 @@ def main():
                 if knn5c == true_nc:
                     d['5-nn-conf'][0] += 1
 
-                # Track confidence calibration
-                bin_lo = min(int(conf * 10), 9) / 10
-                bin_key = f"{bin_lo:.1f}-{bin_lo+0.1:.1f}"
-                if bin_key in conf_bins:
-                    conf_bins[bin_key][1] += 1
+                # Track by agreement level
+                alev = round(conf, 1)
+                if alev in agree_levels:
+                    agree_levels[alev][1] += 1
                     if knn5c == true_nc:
-                        conf_bins[bin_key][0] += 1
+                        agree_levels[alev][0] += 1
 
         for m in METHODS:
             totals[m][0] += d[m][0]
@@ -394,6 +379,7 @@ def main():
         label = {'voronoi': 'Voronoi (nearest sch)',
                  '1-nn': '1-NN (nearest sample)',
                  '5-nn': '5-NN (majority vote)',
+                 '5-nn-conf': '5-NN + conf (agr*prox*den)',
                  '5-nn-conf': '5-NN + confidence'}[m]
         if tot:
             print(f"{label:<25} {ok:>8} {tot:>8} {ok/tot*100:>9.1f}%")
@@ -418,14 +404,18 @@ def main():
         row += f" {n_dist:>10}"
         print(row)
 
-    # Confidence calibration: does the confidence score predict accuracy?
-    print(f"\nConfidence calibration (5-NN + confidence):")
-    print(f"{'Confidence':>12} {'Correct':>8} {'Total':>8} {'Accuracy':>10}")
-    print(f"{'-'*12} {'-'*8} {'-'*8} {'-'*10}")
-    for bk in sorted(conf_bins.keys()):
-        ok, tot = conf_bins[bk]
+    # Confidence = agreement fraction — should be monotonic with accuracy
+    print(f"\nConfidence calibration (agreement = votes_for_winner / k):")
+    print(f"{'Agreement':>10} {'Correct':>8} {'Total':>8} {'Accuracy':>10} {'Label'}")
+    print(f"{'-'*10} {'-'*8} {'-'*8} {'-'*10} {'-'*20}")
+    labels = {0.0: 'Voronoi fallback', 0.2: '1/5 neighbors',
+              0.4: '2/5 plurality', 0.6: '3/5 majority',
+              0.8: '4/5 agreement', 1.0: '5/5 unanimous'}
+    for alev in sorted(agree_levels.keys()):
+        ok, tot = agree_levels[alev]
         if tot >= 10:
-            print(f"{bk:>12} {ok:>8} {tot:>8} {ok/tot*100:>9.1f}%")
+            print(f"{alev:>10.1f} {ok:>8} {tot:>8} "
+                  f"{ok/tot*100:>9.1f}% {labels.get(alev, '')}")
 
     # Best method per district
     best_method_counts = defaultdict(int)

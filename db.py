@@ -473,11 +473,11 @@ def put_zone_sample(lat: float, lon: float, ncessch, school_name: str,
 
 def nearest_zone_sample(lat: float, lon: float, max_miles: float = 1.0,
                         level: str = 'elementary'):
-    """5-NN school zone classifier: majority vote of 5 nearest labeled samples,
-    with a calibrated confidence score (agreement x proximity x density).
+    """5-NN school zone classifier: majority vote of 5 nearest labeled samples.
 
-    Cross-validated at 86-94% accuracy across levels. The confidence score
-    predicts accuracy: <0.1 → ~71%, 0.3-0.4 → ~85%, 0.8-0.9 → ~98%.
+    Confidence = vote agreement fraction (votes_for_winner / k).
+    Cross-validated accuracy by agreement: 0.6 (3/5) → 50%, 0.8 (4/5) → 77%,
+    1.0 (5/5) → 96%.
 
     Returns {'ncessch','school_name','district','distance_mi','confidence'}
     or None."""
@@ -523,10 +523,7 @@ def nearest_zone_sample(lat: float, lon: float, max_miles: float = 1.0,
         best_nc = max(votes, key=votes.get)
 
         agreement = votes[best_nc] / len(neighbors)
-        nearest_agree = next(d for d, nc, _, _ in scored if nc == best_nc)
-        proximity = math.exp(-nearest_agree / 0.3)
-        density = min(1.0, math.log1p(len(scored)) / math.log1p(20))
-        confidence = round(agreement * proximity * density, 3)
+        confidence = round(agreement, 3)
 
         best_info = next((snm, sdist) for _, nc, snm, sdist in scored if nc == best_nc)
 
