@@ -5,8 +5,13 @@ into — not the district average, and not the nearest school.
 
 Built on **public government data** — Census boundaries, the NCES school
 directory, federal attendance zones, and state test scores. The database is
-fully reproducible and redistributable. An optional `--non-free` flag adds
-scraped GreatSchools ratings for broader coverage.
+fully reproducible and redistributable. An optional `--non-free` build flag
+also downloads GreatSchools ratings into your local database for broader
+coverage (personal use only).
+
+Searches never look anything up live: every rating comes from the database you
+built. A state you haven't built (or a school your build has no rating for)
+gets no rating from a live source.
 
 ## Why this exists
 
@@ -50,8 +55,10 @@ locations (NCES CCD), attendance zones (NCES SABS), and state test scores
 resumable. See [data sources](docs/data-sources.md) for details and upstream
 failure modes.
 
-`--non-free` adds a GreatSchools rating scrape. The scraped data can't be
-redistributed, so a `--non-free` build is for personal use only.
+`--non-free` adds a one-time GreatSchools rating download into the same
+database (`school_ratings`, source `greatschools`). The scraped data can't be
+redistributed, so a `--non-free` build is for personal use only. Ratings don't
+expire; re-run the `ratings` step (`--only ratings`) to refresh them.
 
 ## Data sources
 
@@ -71,7 +78,7 @@ Full provenance details: [docs/data-sources.md](docs/data-sources.md)
 | `zoned` | The address's assigned school | exact |
 | `district-sole` | The district has one school at this level | exact |
 | `district-min` | The worst-rated school in the district | a floor |
-| `area-avg` | ~3 mi radius average — last resort | not a bound |
+| `area-avg` | Average of the rated schools in your database within ~3 mi — last resort | not a bound |
 
 **The rating is never optimistic and never null.** `--min-rating 7` means
 no school this address could be assigned to rates below 7.

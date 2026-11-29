@@ -199,12 +199,34 @@ def test_db_backed(fails):
     if 'path' not in st or 'namespaces' not in st:
         fails.append(f"get_stats shape: {st}")
 
+    # Area ratings come from the local DB only: same shape as before, and a
+    # built MA db must yield rated elementary schools around Northborough.
+    area = api.get_area_ratings(42.3195, -71.6459)
+    if set(area) != {'elementary', 'middle', 'high', 'other'}:
+        fails.append(f"get_area_ratings levels: {sorted(area)}")
+    if not area['elementary'].get('count'):
+        fails.append("get_area_ratings found no rated elementary schools near Northborough")
+    # Stored ratings must not expire at read time (they once all did at 90 days).
+    rated = [r for r in rows if r.get('rating') is not None]
+    if rated and api.db.get_school_rating(rated[0]['ncessch']) is None:
+        fails.append("get_school_rating hid a stored rating")
+
+
+def test_no_live_lookups(fails):
+    """Searches never scrape GreatSchools: ratings are built into the db by
+    scripts/setup_state.py --non-free, not fetched per search."""
+    if 'greatschools_scraper' in sys.modules:
+        fails.append("api imports greatschools_scraper (live lookups in the search path)")
+    if hasattr(api, 'get_ratings_by_level'):
+        fails.append("api exposes get_ratings_by_level")
+
 
 def main():
     fails = []
     test_pure(fails)
     test_resolve_precedence(fails)
     test_db_backed(fails)
+    test_no_live_lookups(fails)
     if fails:
         print(f"FAILED {len(fails)}")
         for f in fails:

@@ -159,6 +159,11 @@ CREATE INDEX IF NOT EXISTS tax_rates_lookup ON tax_rates(state, municipality);
 """
 
 # Ratings are published annually.
+# Age after which the BUILD scripts treat a stored rating as due for a re-fetch
+# (scripts/backfill_school_ratings.py --refresh). Runtime reads never expire a
+# rating: the school_ratings table is a database we build (setup_state.py), not
+# a cache, and expiring it at read time silently blanked every rating once the
+# build was 90 days old.
 RATING_TTL_DAYS = 90
 
 # ---------------------------------------------------------------------------
@@ -329,15 +334,16 @@ def put_school_rating(ncessch: str, rating, matched_name: str = '',
 
 
 def _rating_is_fresh(rating, fetched_at, source,
-                     max_age_days: int = RATING_TTL_DAYS) -> bool:
-    """Is a stored rating still usable? Hand-entered rows (source='manual')
-    never expire -- you entered them deliberately. 'not-rated-*' rows are
-    intentionally NULL (structurally unratable) and also never expire."""
+                     max_age_days: int = None) -> bool:
+    """Is a stored rating usable? max_age_days=None (the default, used by every
+    runtime read) means no age limit. Hand-entered rows (source='manual') never
+    expire. 'not-rated-*' rows are intentionally NULL (structurally unratable)
+    and also never expire."""
     if source in ('not-rated-pk', 'not-rated-alt'):
         return True
     if rating is None:
         return False
-    if source != 'manual' and fetched_at:
+    if max_age_days is not None and source != 'manual' and fetched_at:
         try:
             age = datetime.now(timezone.utc) - datetime.fromisoformat(fetched_at)
             if age > timedelta(days=max_age_days):
@@ -347,8 +353,9 @@ def _rating_is_fresh(rating, fetched_at, source,
     return True
 
 
-def get_school_rating(ncessch: str, max_age_days: int = RATING_TTL_DAYS):
-    """Rating for one school, or None if absent/stale."""
+def get_school_rating(ncessch: str, max_age_days: int = None):
+    """Rating for one school, or None if absent. Pass max_age_days to also
+    treat older rows as absent (build scripts deciding what to re-fetch)."""
     try:
         with _lock:
             cur = _connect().execute(

@@ -29,7 +29,7 @@ strict precedence order. The first source that produces a result wins.
 | `district-sole` | The district has only one school at this level | exact |
 | `district-min` | The **worst-rated** school in the district (`*_best` shows the best) | a floor |
 | `zoned-unrated` | School identified, but no rating source covers it | unknown |
-| `area-avg` | ~3 mi radius average — last resort | **not a bound** |
+| `area-avg` | Average of rated schools in the local DB within 3 mi of the address's ~1 km cell — last resort (`api.py::get_area_ratings`) | **not a bound** |
 
 Implementation: `api.py::_resolve_level`.
 

@@ -3,7 +3,7 @@
 Data-access facade: every read the app performs goes through this module.
 
 The rest of the codebase divides cleanly around it:
-  - api.py (this file): db tables, GPKG district/zone lookups, GreatSchools,
+  - api.py (this file): db tables, GPKG district/zone lookups,
     Nominatim/Overpass, and homeharvest listings -- all reachable as plain
     function calls with scalar/dict arguments and JSON-serializable returns.
   - search.py: quota-fill orchestration, DataFrame assembly, CLI, map.
@@ -35,7 +35,6 @@ import pandas as pd
 import db
 from school_district_lookup import lookup_coords, lookup_attendance_zone
 from school_match import names_match
-from greatschools_scraper import get_ratings_by_level
 from homeharvest import scrape_property
 
 
@@ -279,36 +278,46 @@ def new_session() -> Session:
     return Session()
 
 
-def get_area_ratings(lat: float, lon: float, session: Session = None) -> dict:
-    """GreatSchools ratings for the ~1km cell containing a point.
+AREA_RADIUS_MILES = 3.0
 
-    Three tiers: session memo (this run) -> sqlite ratings_v2 (across runs)
-    -> live scrape. The query uses the cell CENTROID, not the raw coords: the
-    cache key is quantized to ~1km, so fetching by raw coords would let two
-    addresses in the same cell issue different radius queries and race to
-    overwrite one key with different ratings.
+
+def get_area_ratings(lat: float, lon: float, session: Session = None) -> dict:
+    """Ratings of the schools within AREA_RADIUS_MILES of the ~1km cell
+    containing a point, from the local school database only.
+
+    No live lookups: ratings come from the school_ratings table that
+    scripts/setup_state.py builds (state test scores in the free build, plus
+    GreatSchools with --non-free). The cell CENTROID is used, not the raw
+    coords, so every address in a cell gets the same answer.
 
     Returns {level: {'rating','count','top_school','top_rating','schools':[...]}}
-    with empty dicts per level on scrape failure (failures are never cached)."""
+    for elementary/middle/high/other; 'rating' is the plain average and None
+    when no rated school is in range."""
     cell_lat, cell_lon = round(float(lat), 2), round(float(lon), 2)
     cache_key = f'{cell_lat},{cell_lon}'
-
-    r = None
     if session is not None:
         with session.lock:
-            r = session.ratings_memo.get(cache_key)
-    if r is None:
-        r = db.get('ratings_v2', cache_key)
-    if r is None:
-        # Fetch outside the lock; concurrent duplicate fetches of the same
-        # ~1km cell are wasteful but harmless.
-        try:
-            r = get_ratings_by_level(cell_lat, cell_lon)
-            # Only persist real results -- caching a failed scrape would
-            # blank out this cell for the whole TTL.
-            db.put('ratings_v2', cache_key, r)
-        except Exception:
-            r = {'elementary': {}, 'middle': {}, 'high': {}}
+            if cache_key in session.ratings_memo:
+                return session.ratings_memo[cache_key]
+
+    near = db.schools_near(cell_lat, cell_lon, AREA_RADIUS_MILES, limit=1000)
+    r = {}
+    for level in ('elementary', 'middle', 'high', 'other'):
+        rated = [s for s in near
+                 if s.get('level') == level and s.get('rating') is not None]
+        if rated:
+            top = max(rated, key=lambda s: s['rating'])
+            r[level] = {
+                'rating': round(sum(s['rating'] for s in rated) / len(rated), 1),
+                'count': len(rated),
+                'top_school': top['name'],
+                'top_rating': top['rating'],
+                'schools': [{'name': s['name'], 'rating': s['rating'],
+                             'ncessch': s['ncessch']} for s in rated],
+            }
+        else:
+            r[level] = {'rating': None, 'count': 0, 'top_school': None,
+                        'top_rating': None, 'schools': []}
     if session is not None:
         with session.lock:
             session.ratings_memo[cache_key] = r
@@ -323,9 +332,9 @@ _SABS_LEVEL = {'elementary': ('1', 'primary'), 'middle': ('2', 'middle'),
 def _rating_for_school(name: str, ncessch: str, ratings: dict):
     """Rating for one specific school.
 
-    Prefers the schools table (exact, keyed by NCES id, populated by
-    scripts/backfill_school_ratings.py) and falls back to name-matching within
-    this cell's GreatSchools payload. Returns None when the school can't be
+    Prefers the school_ratings row (exact, keyed by NCES id) and falls back to
+    name-matching against the rated schools near this cell (same local
+    database, for zones whose NCES id didn't join). Returns None when the school can't be
     identified confidently -- the caller then keeps the area average and marks
     it unconfirmed rather than attaching another school's number."""
     if ncessch:

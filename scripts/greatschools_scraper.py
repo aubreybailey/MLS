@@ -3,6 +3,11 @@
 GreatSchools Rating Scraper
 
 Fetches school ratings from GreatSchools.org search results.
+
+BUILD-TIME ONLY. Used by setup_state.py --non-free (backfill_school_ratings.py)
+and the manual zone samplers to fill the local database. The search path
+(api.py) must never import this: searches read ratings from the database only
+(scripts/test_api.py guards that).
 """
 
 import json

@@ -7,8 +7,12 @@ A school-aware rental search app (Streamlit web UI + CLI). Resolves the
 **guaranteed worst-case floor** where it isn't — never an optimistic guess,
 never null.
 
-Default build uses only public government data. `--non-free` adds scraped
-GreatSchools ratings. Licensed CC BY-NC-SA 4.0.
+Searches read **only the local database** — no live rating lookups. What's in
+that database is decided at build time: the default (free) build uses only
+public government data; `setup_state.py --non-free` additionally downloads
+GreatSchools ratings once into `school_ratings`, for personal use. The author's
+own deployment (mls.k8s.dnavinci.com) runs a `--non-free` build. Licensed
+CC BY-NC-SA 4.0.
 
 ## Production: the homecloud k8s cluster
 
@@ -125,8 +129,11 @@ sources fail in ways that produce silently incomplete data — do not
 One SQLite file, three roles:
 - **TTL cache** (`lookups` table) — degrades to live fetch on error, never raises
 - **School directory** (`schools` table) — keyed by `ncessch`
-- **School ratings** (`school_ratings` table) — refreshes on a different cadence;
-  `source='manual'` never expires; `source='not-rated-*'` never expires
+- **School ratings** (`school_ratings` table) — a built database, not a cache:
+  runtime reads never expire a row (`fetched_at` only tells the build scripts
+  what `--refresh` would re-fetch). Re-run `setup_state.py` to update ratings.
+  The old `ratings_v2` lookup namespace (live per-cell GreatSchools scrapes) is
+  no longer read.
 
 Source priority: `manual`/`not-rated-*` (3) > `greatschools`/`mcas`/`niche` (2) > `cityspire-2020` (1).
 Equal-rank writes: last write wins.

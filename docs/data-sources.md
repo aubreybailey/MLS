@@ -76,6 +76,8 @@ own departments of education. See `docs/state-MA.md` for calibration details.
 ## Scraped sources (--non-free pipeline)
 
 These require `--non-free` and produce data that cannot be redistributed.
+They run only at build time and land in the local database; searches never
+fetch from these sites.
 
 ### GreatSchools — school ratings
 
