@@ -24,7 +24,7 @@ import api
 
 ENRICH_KEYS = [
     'address', 'city', 'state', 'zip', 'price', 'beds', 'baths', 'sqft',
-    'lat', 'lon', 'url', 'flags',
+    'lat', 'lon', 'url', 'flags', 'listing_type',
     'district', 'district_grades', 'district_hs', 'district_hs_grades',
     'elem', 'elem_school', 'elem_best', 'elem_source', 'elem_confirm',
     'mid', 'mid_school', 'mid_best', 'mid_source', 'mid_confirm',

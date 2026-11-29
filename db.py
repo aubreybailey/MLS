@@ -139,6 +139,23 @@ CREATE TABLE IF NOT EXISTS city_coverage (
     swept_at    TEXT,
     PRIMARY KEY (state, city)
 );
+
+-- Municipal property tax rates per $1,000 of assessed value, sourced from
+-- MA DOR via joeshimkus.com aggregation of DLS Databank certified rates.
+-- Used to estimate monthly property tax for sale listings.
+CREATE TABLE IF NOT EXISTS tax_rates (
+    state        TEXT NOT NULL,
+    municipality TEXT NOT NULL,
+    fiscal_year  INTEGER NOT NULL,
+    res_rate     REAL,             -- residential rate per $1,000
+    comm_rate    REAL,             -- commercial rate per $1,000
+    avg_value    REAL,             -- avg single-family assessed value
+    avg_bill     REAL,             -- avg single-family tax bill
+    source       TEXT DEFAULT 'dls-aggregated',
+    updated_at   TEXT,
+    PRIMARY KEY (state, municipality, fiscal_year)
+);
+CREATE INDEX IF NOT EXISTS tax_rates_lookup ON tax_rates(state, municipality);
 """
 
 # Ratings are published annually.
@@ -180,6 +197,9 @@ PROVENANCE = {
     # Human-verified (never expires, never auto-overwritten)
     'manual':                  'manual',      # school_ratings: hand-entered rating
     'manual-research':         'manual',      # districts: verified via deliberate testing
+
+    # Tax rate data (published annually by MA DOR, aggregated by third party)
+    'dls-aggregated':          'government',  # tax_rates: DOR-certified rates via aggregator
 }
 
 
@@ -627,6 +647,55 @@ def city_coverage(state: str = None, complete_only: bool = False) -> list:
             return [dict(zip(keys, r)) for r in _connect().execute(sql, args)]
     except Exception:
         return []
+
+
+def upsert_tax_rates(rows: list) -> int:
+    """Insert or update municipal tax rates. Each row is a dict with keys:
+    state, municipality, fiscal_year, res_rate, and optionally comm_rate,
+    avg_value, avg_bill, source."""
+    if not rows:
+        return 0
+    now = datetime.now(timezone.utc).isoformat()
+    inserted = 0
+    with _lock:
+        conn = _connect()
+        for r in rows:
+            conn.execute(
+                '''INSERT INTO tax_rates
+                   (state, municipality, fiscal_year, res_rate, comm_rate,
+                    avg_value, avg_bill, source, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(state, municipality, fiscal_year) DO UPDATE SET
+                   res_rate=excluded.res_rate, comm_rate=excluded.comm_rate,
+                   avg_value=excluded.avg_value, avg_bill=excluded.avg_bill,
+                   source=excluded.source, updated_at=excluded.updated_at''',
+                (r['state'], r['municipality'], r['fiscal_year'],
+                 r.get('res_rate'), r.get('comm_rate'),
+                 r.get('avg_value'), r.get('avg_bill'),
+                 r.get('source', 'dls-aggregated'), now))
+            inserted += 1
+        conn.commit()
+    return inserted
+
+
+def get_tax_rate(state: str, municipality: str) -> dict | None:
+    """Most recent residential tax rate for a municipality.
+    Returns {res_rate, fiscal_year, avg_value, avg_bill} or None."""
+    try:
+        with _lock:
+            cur = _connect().execute(
+                '''SELECT res_rate, fiscal_year, avg_value, avg_bill
+                   FROM tax_rates
+                   WHERE state = ? AND municipality = ?
+                   ORDER BY fiscal_year DESC LIMIT 1''',
+                (state, municipality))
+            row = cur.fetchone()
+        if row:
+            return {'res_rate': row[0], 'fiscal_year': row[1],
+                    'avg_value': row[2], 'avg_bill': row[3]}
+    except Exception:
+        pass
+    return None
 
 
 def stats() -> dict:

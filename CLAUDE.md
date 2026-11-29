@@ -10,12 +10,30 @@ never null.
 Default build uses only public government data. `--non-free` adds scraped
 GreatSchools ratings. Licensed CC BY-NC-SA 4.0.
 
-## Commands
+## Production: the homecloud k8s cluster
+
+The live app is **https://mls.k8s.dnavinci.com** (since 2026-11-15), run by
+Argo CD from `~/code/terraform_homecloud`. Do NOT `docker compose up` the local
+stack as "the app" — it's retired. Full procedure:
+`~/code/terraform_homecloud/docs/deploying-apps.md`.
+
+- Manifests: `terraform_homecloud/deploy/config/mls/mls.yaml` (web Deployment,
+  daily 08:00 ET `notify` CronJob, one PVC with `data/` `cache/` `notify/`,
+  ConfigMap env incl. `NTFY_SERVER=http://192.168.1.4:2586`).
+- Ship code = new image tag (re-pushing a tag restarts nothing):
+  ```bash
+  podman build -t 192.168.1.2:30500/mls:YYYY-MM-DD .
+  podman push --tls-verify=false 192.168.1.2:30500/mls:YYYY-MM-DD
+  # then bump BOTH image: lines in mls.yaml, commit + push homecloud (Gitea)
+  ```
+- Inspect: `export KUBECONFIG=~/code/terraform_homecloud/.kube/config;
+  kubectl -n mls get pods; kubectl -n mls logs deploy/web`
+- Config changes go through Git; Argo reverts manual `kubectl` edits.
+
+## Commands (local dev/test only)
 
 ```bash
-# Deploy / run (podman-compose under the hood)
-docker compose build web cli          # REQUIRED after any code change
-docker compose up -d web              # web UI at http://localhost:8501
+docker compose build web cli          # REQUIRED after any code change (local images)
 docker compose run --rm cli "Providence, RI" --limit 25 --school-level elementary --min-rating 7
 
 # Dev: mount live code, no rebuild
@@ -38,7 +56,7 @@ docker run --rm -e SCHOOLS_DB=/app/cache/schools.db -v "$(pwd)/cache:/app/cache"
   --entrypoint python mls-cli /app/scripts/test_api.py
 ```
 
-## Deploy gotchas (these have all bitten before)
+## Local podman gotchas (these have all bitten before)
 
 - `docker compose build web`/`build cli` is **mandatory after every code change** —
   `web` and `cli` are separate images and both COPY the source in.

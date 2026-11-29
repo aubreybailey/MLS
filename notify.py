@@ -8,7 +8,10 @@ since the last run to an ntfy topic. Intended to be run daily (e.g. from cron).
 Config/state live under ./notify/ by default (override with env vars):
   SAVED_SEARCHES  path to saved_searches.json   (default: notify/saved_searches.json)
   NOTIFY_STATE    path to dedup state json       (default: notify/notify_state.json)
-  NTFY_SERVER     base URL of the ntfy server    (default: http://192.168.1.4)
+  NTFY_SERVER     base URL of the ntfy server    (default: http://192.168.1.4:2586)
+  NTFY_TOKEN      ntfy access token (Bearer). The server refuses anonymous
+                  publishing, so without it every push fails with 403.
+  NTFY_TOPIC      default topic for searches that don't name one (default: mls)
 
 Usage:
   python notify.py                 # run all saved searches, push new listings
@@ -30,7 +33,9 @@ SAVED_SEARCHES_PATH = os.environ.get("SAVED_SEARCHES",
                                      os.path.join(_HERE, "notify", "saved_searches.json"))
 NOTIFY_STATE_PATH = os.environ.get("NOTIFY_STATE",
                                    os.path.join(_HERE, "notify", "notify_state.json"))
-NTFY_SERVER = os.environ.get("NTFY_SERVER", "http://192.168.1.4")
+NTFY_SERVER = os.environ.get("NTFY_SERVER", "http://192.168.1.4:2586")
+NTFY_TOKEN = os.environ.get("NTFY_TOKEN", "")
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "mls")
 
 # Fields of a saved search that get passed straight to search_and_enrich.
 SEARCH_FIELDS = ("location", "radius_miles", "limit", "min_beds", "max_price",
@@ -87,6 +92,8 @@ def ntfy_publish(topic: str, title: str, message: str,
         headers["Tags"] = ",".join(tags)
     if click:
         headers["Click"] = click
+    if NTFY_TOKEN:
+        headers["Authorization"] = f"Bearer {NTFY_TOKEN}"
     req = urllib.request.Request(f"{base}/{topic}", data=message.encode("utf-8"),
                                  headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=15) as r:
@@ -108,7 +115,7 @@ def process_search(cfg: dict, state: dict, dry_run: bool = False,
     baseline for a search is only committed after a successful send (so a failed
     push is retried next run). First encounter seeds silently."""
     name = cfg.get("name") or cfg["location"]
-    topic = cfg.get("topic") or slugify(name)
+    topic = cfg.get("topic") or NTFY_TOPIC
     kwargs = {k: cfg[k] for k in SEARCH_FIELDS if k in cfg}
     # Saved searches written before the level picker existed used min_elem,
     # which meant "minimum elementary rating".
@@ -165,18 +172,22 @@ def main() -> int:
         if not searches:
             print(f"No saved searches in {SAVED_SEARCHES_PATH}")
         for s in searches:
-            print(f"- {s.get('name', s.get('location'))}  ->  topic '{s.get('topic') or slugify(s.get('name', s['location']))}'")
+            print(f"- {s.get('name', s.get('location'))}  ->  topic '{s.get('topic') or NTFY_TOPIC}'")
         return 0
 
     if not searches:
         print(f"No saved searches in {SAVED_SEARCHES_PATH}. Create one from the web UI "
-              f"or copy notify/saved_searches.example.json.")
-        return 1
+              f"or copy notify/saved_searches.example.json. Nothing to do.")
+        return 0       # not an error: the daily job shouldn't show as Failed
 
+    if not NTFY_TOKEN and not args.dry_run:
+        print("warning: NTFY_TOKEN is not set; the ntfy server will refuse pushes (403).",
+              file=sys.stderr)
     print(f"ntfy server: {NTFY_SERVER}  |  {len(searches)} saved search(es)"
           + ("  [DRY RUN]" if args.dry_run else ""))
     state = _load_json(NOTIFY_STATE_PATH, {})
     total_new = 0
+    errors = 0
     for cfg in searches:
         try:
             res = process_search(cfg, state, dry_run=args.dry_run, verbose=args.verbose)
@@ -187,12 +198,15 @@ def main() -> int:
                 for line in res["body"].splitlines():
                     print(f"    {line}")
         except Exception as e:
+            errors += 1
             print(f"  {cfg.get('name', cfg.get('location', '?'))}: ERROR {e}", file=sys.stderr)
 
     if not args.dry_run:
         _save_json(NOTIFY_STATE_PATH, state)
-    print(f"Done. {total_new} new listing(s) total.")
-    return 0
+    print(f"Done. {total_new} new listing(s) total"
+          + (f", {errors} search(es) failed." if errors else "."))
+    # Non-zero so a failed push (bad token, server down) shows up as a failed Job.
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":

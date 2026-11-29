@@ -73,8 +73,10 @@ def search_and_enrich(location: str, limit: int = 50, min_beds: int = None,
                       school_level: str = 'elementary', min_sqft: int = None,
                       hide_flagged: bool = False, hide_units: bool = False,
                       radius_miles: float = None, max_workers: int = 8,
+                      listing_type: str = 'for_rent',
+                      mortgage_rate: float = None, down_pct: float = None,
                       progress_cb=None, verbose: bool = True) -> pd.DataFrame:
-    """Search rentals and enrich with school ratings and warning flags.
+    """Search listings and enrich with school ratings and warning flags.
 
     `limit` is a quota of listings that PASS the filters. Listings are enriched
     in discovery order and non-matches discarded until `limit` hits are collected
@@ -89,7 +91,7 @@ def search_and_enrich(location: str, limit: int = 50, min_beds: int = None,
         g = api.geocode(location)
         center_lat, center_lon, state = g['lat'], g['lon'], g['state']
         if center_lat is not None:
-            towns = api.towns_within(center_lat, center_lon, radius_miles, verbose)[:MAX_TOWNS_EXPAND]
+            towns = api.towns_within(center_lat, center_lon, radius_miles, verbose)
             if verbose:
                 print(f"Searching {location} + up to {len(towns)} towns within "
                       f"{radius_miles} mi, expanding until {limit} hits...")
@@ -101,14 +103,23 @@ def search_and_enrich(location: str, limit: int = 50, min_beds: int = None,
     seen = set()                       # dedup listings across the city + overlapping zips
     session = api.new_session()        # per-run memo for area-ratings cells
     hits, scanned, pool, towns_used = [], 0, 0, 0
+    # Which towns the expansion actually reached, nearest-first: [(name, mi)].
+    # The search stops once the hit quota fills, so on a big radius most towns
+    # are never searched -- callers surface this so an absent town (e.g.
+    # Waltham on a 20mi Framingham search) isn't mistaken for "no listings".
+    towns_searched = []
 
     def _location_stream():
         """Primary city first, then towns nearest->farthest. Each town's zip is
         resolved lazily (only once we reach it), falling back to 'Town, ST'."""
-        yield location, None
-        for t in towns:
-            code = api.town_zip(t['name'], t['lat'], t['lon'], state)
-            yield (code or f"{t['name']}, {state}"), t['distance_mi']
+        yield location, None, None
+        primary = location.replace(' ', '').lower()
+        for t in towns[:MAX_TOWNS_EXPAND]:
+            st = t.get('state') or state   # a radius can cross a state line
+            if f"{t['name']},{st}".replace(' ', '').lower() == primary:
+                continue                   # already searched as the primary location
+            code = api.town_zip(t['name'], t['lat'], t['lon'], st)
+            yield (code or f"{t['name']}, {st}"), t['distance_mi'], t['name']
 
     def _prefilter(raw):
         """Yield rows passing the cheap pre-enrichment filters (beds/price/radius
@@ -133,13 +144,14 @@ def search_and_enrich(location: str, limit: int = 50, min_beds: int = None,
     # parallel chunks (quota-fill, overshoot bounded to a chunk) and stop the whole
     # search as soon as `limit` hits are collected.
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
-        for loc, dist in _location_stream():
+        for loc, dist, town_name in _location_stream():
             if len(hits) >= limit:
                 break
             if dist is not None:
                 towns_used += 1
+                towns_searched.append((town_name, round(dist, 1)))
             try:
-                raw = api.get_listings(loc)
+                raw = api.get_listings(loc, listing_type=listing_type)
             except Exception as e:
                 if verbose:
                     print(f"  {loc}: skipped ({e})")
@@ -151,8 +163,13 @@ def search_and_enrich(location: str, limit: int = 50, min_beds: int = None,
             for chunk in _chunks(rows, max_workers):
                 if len(hits) >= limit:
                     break
+                _enrich_kw = dict(listing_type=listing_type)
+                if mortgage_rate is not None:
+                    _enrich_kw['mortgage_rate'] = mortgage_rate
+                if down_pct is not None:
+                    _enrich_kw['down_pct'] = down_pct
                 enriched = list(ex.map(
-                    lambda r: api.enrich_listing(r, session), chunk))
+                    lambda r: api.enrich_listing(r, session, **_enrich_kw), chunk))
                 for rec in enriched:
                     scanned += 1
                     if not _passes(rec, min_rating, hide_flagged, hide_units,
@@ -180,7 +197,28 @@ def search_and_enrich(location: str, limit: int = 50, min_beds: int = None,
         # Hits are collected in discovery order; sort only for display.
         df = df.sort_values('elem', ascending=False, na_position='last')
     df.attrs.update(scanned=scanned, pool=pool, limit=limit, matched=len(df),
-                    towns_used=towns_used)
+                    towns_used=towns_used, towns_searched=towns_searched,
+                    towns_in_radius=len(towns), radius_miles=radius_miles)
+    return df
+
+
+def coverage_note(attrs: dict):
+    """One-line explanation when a radius search didn't reach every town in
+    the radius, or None when coverage was complete / not a radius search."""
+    radius = attrs.get('radius_miles')
+    total = attrs.get('towns_in_radius') or 0
+    searched = attrs.get('towns_searched') or []
+    if not radius or len(searched) >= total:
+        return None
+    reach = searched[-1][1] if searched else 0
+    names = ', '.join(n for n, _ in searched) or 'no nearby towns'
+    if attrs.get('matched', 0) >= attrs.get('limit', 0):
+        why = ("the target hits filled first, so farther towns were never "
+               "searched. Raise Target hits, or search a farther town directly.")
+    else:
+        why = (f"the {MAX_TOWNS_EXPAND}-town search cap was reached.")
+    return (f"Searched the primary city + {len(searched)} of {total} towns within "
+            f"{radius:g} mi (out to {reach:g} mi: {names}). Stopped because {why}")
     return df
 
 
@@ -373,6 +411,9 @@ Examples:
         print(f"\n0 listings matched your filters (scanned {df.attrs.get('scanned', 0)}).")
         return 0
 
+    note = coverage_note(df.attrs)
+    if note:
+        print(f"\n{note}")
     target = df.attrs.get('limit', args.limit)
     if len(df) < target:
         print(f"\nFound {len(df)} of {target} requested — pool exhausted after scanning {df.attrs.get('scanned', '?')} listings.")

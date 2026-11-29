@@ -109,13 +109,25 @@ def geocode(location: str) -> dict:
     return {'lat': None, 'lon': None, 'state': None}
 
 
+# Circuit breaker: the public Overpass server regularly goes unresponsive for
+# hours (every query times out). Without this, a radius search resolving N
+# uncached town zips would burn N x 12s in sequence before falling back.
+_OVERPASS_COOLDOWN_S = 600
+_overpass_down_until = [0.0]
+
+
 def _overpass_zip_near(lat: float, lon: float, radius_m: int = 2000) -> str:
     """Find the most common addr:postcode on nodes near a point."""
+    if time.monotonic() < _overpass_down_until[0]:
+        return ''
     query = (f'[out:json][timeout:10];'
              f'node["addr:postcode"](around:{radius_m},{lat},{lon});'
              f'out tags;')
     url = f"{_OVERPASS_ENDPOINT}?data={urllib.parse.quote(query)}"
     result = _http_get_json(url, timeout=12.0, user_agent=_OVERPASS_UA)
+    if result is None:
+        _overpass_down_until[0] = time.monotonic() + _OVERPASS_COOLDOWN_S
+        return ''
     if not result:
         return ''
     codes = [e['tags']['addr:postcode'] for e in result.get('elements', [])
@@ -140,48 +152,51 @@ def town_zip(name: str, lat: float, lon: float, state: str) -> str:
     return code
 
 
+_CITIES_CSV = os.path.join(_HERE, 'us_cities.csv')
+_cities = []                       # [(name, state, lat, lon)], loaded once
+_cities_lock = threading.Lock()
+
+
+def _load_cities() -> list:
+    with _cities_lock:
+        if not _cities:
+            import csv
+            with open(_CITIES_CSV, newline='') as f:
+                for r in csv.DictReader(f):
+                    try:
+                        _cities.append((r['city'], r['state'],
+                                        float(r['lat']), float(r['lon'])))
+                    except (KeyError, ValueError):
+                        continue
+    return _cities
+
+
 def towns_within(lat: float, lon: float, radius_miles: float,
                  verbose: bool = False) -> list:
-    """All town/city nodes within radius, nearest-first, as
-    [{'name','lat','lon','distance_mi'}]. One Overpass call with a hard
-    timeout; returns [] on failure so the caller falls back to the primary
-    city only. Zip resolution is deferred (town_zip) so towns are resolved
-    lazily as a search expands outward.
+    """All towns/cities within radius, nearest-first, as
+    [{'name','state','lat','lon','distance_mi'}].
 
-    NOTE: the db 'towns' cache stores the legacy [dist, name, lat, lon] list
-    format -- existing cache entries must keep hitting -- so conversion to
-    dicts happens only at the return boundary."""
-    cache_key = f'{round(lat, 2)},{round(lon, 2)},{radius_miles}'
+    Sourced from the bundled us_cities.csv (Census Gazetteer places + New
+    England county subdivisions, so MA towns like Natick are present). This
+    used to be a live Overpass query, but the public Overpass server goes
+    unresponsive for long stretches and the search then silently collapsed
+    to the primary city only. A local table can't fail that way.
 
-    def _to_dicts(tuples):
-        return [{'name': t[1], 'lat': t[2], 'lon': t[3], 'distance_mi': t[0]}
-                for t in tuples]
-
-    cached = db.get('towns', cache_key)
-    if cached is not None:
-        return _to_dicts([tuple(t) for t in cached])
-
-    radius_m = int(radius_miles * 1609.34)
-    query = (f'[out:json][timeout:20];'
-             f'(node["place"~"^(city|town)$"](around:{radius_m},{lat},{lon}););'
-             f'out body;')
-    url = f"{_OVERPASS_ENDPOINT}?data={urllib.parse.quote(query)}"
-    result = _http_get_json(url, timeout=25.0, user_agent=_OVERPASS_UA)
-    if not result:
-        if verbose:
-            print("  Overpass town lookup failed/timed out; searching primary city only.")
-        return []
-
+    The town at the center itself (distance < 0.5 mi) is excluded: the caller
+    already searches the primary location first."""
     towns = []
-    for el in result.get('elements', []):
-        name = el.get('tags', {}).get('name', '')
-        tlat, tlon = el.get('lat'), el.get('lon')
-        if name and tlat is not None and tlon is not None:
-            towns.append((haversine_miles(lat, lon, tlat, tlon), name, tlat, tlon))
-    towns.sort(key=lambda t: t[0])
-    if towns:                      # don't cache a failed/empty Overpass call
-        db.put('towns', cache_key, towns)
-    return _to_dicts(towns)
+    for name, state, tlat, tlon in _load_cities():
+        # cheap bounding-box reject before the trig
+        if abs(tlat - lat) * 69.0 > radius_miles:
+            continue
+        d = haversine_miles(lat, lon, tlat, tlon)
+        if 0.5 <= d <= radius_miles:
+            towns.append({'name': name, 'state': state, 'lat': tlat,
+                          'lon': tlon, 'distance_mi': d})
+    towns.sort(key=lambda t: t['distance_mi'])
+    if verbose and not towns:
+        print("  No towns found within radius; searching primary city only.")
+    return towns
 
 
 # ---------------------------------------------------------------------------
@@ -445,8 +460,52 @@ def resolve_school(lat: float, lon: float, level: str, zones: dict = None,
 ROOM_KEYWORDS = ['rooming', 'room for rent', 'room rental', 'single room',
                  'not the entire', 'shared', 'room in', 'one room', '1 room']
 
+DEFAULT_MORTGAGE_RATE = 0.068
+DEFAULT_DOWN_PAYMENT = 0.20
+MORTGAGE_TERM_MONTHS = 360  # 30 years
 
-def enrich_listing(listing: dict, session: Session = None) -> dict:
+
+def monthly_cost(price: float, city: str, state: str,
+                 rate: float = DEFAULT_MORTGAGE_RATE,
+                 down_pct: float = DEFAULT_DOWN_PAYMENT,
+                 hoa: float = 0) -> dict:
+    """Estimate monthly ownership cost for a sale listing.
+
+    Returns {mortgage, tax, hoa, total, tax_rate_per_1000, tax_source}."""
+    loan = price * (1 - down_pct)
+    monthly_rate = rate / 12
+    if monthly_rate > 0 and loan > 0:
+        mortgage = loan * monthly_rate / (1 - (1 + monthly_rate) ** -MORTGAGE_TERM_MONTHS)
+    else:
+        mortgage = 0
+
+    tax_monthly = 0
+    tax_rate = None
+    tax_source = 'default'
+    tr = db.get_tax_rate(state, city) if city and state else None
+    if tr and tr['res_rate']:
+        tax_rate = tr['res_rate']
+        tax_monthly = price * tax_rate / 1000 / 12
+        tax_source = f"FY{tr['fiscal_year']}"
+    else:
+        tax_rate = 12.0
+        tax_monthly = price * tax_rate / 1000 / 12
+        tax_source = 'est'
+
+    return {
+        'mortgage': round(mortgage),
+        'tax': round(tax_monthly),
+        'hoa': round(hoa),
+        'total': round(mortgage + tax_monthly + hoa),
+        'tax_rate_per_1000': tax_rate,
+        'tax_source': tax_source,
+    }
+
+
+def enrich_listing(listing: dict, session: Session = None,
+                   listing_type: str = 'for_rent',
+                   mortgage_rate: float = DEFAULT_MORTGAGE_RATE,
+                   down_pct: float = DEFAULT_DOWN_PAYMENT) -> dict:
     """Enrich one raw listing (dict) with warning flags and school data.
 
     Thread-safe: only the shared session memo is mutated, and only under its
@@ -547,10 +606,13 @@ def enrich_listing(listing: dict, session: Session = None) -> dict:
                 top_rating = level_data.get('top_rating')
             school_count += level_data.get('count', 0)
 
-    return {
+    city_name = row.get('city', '')
+    state_code = row.get('state', '')
+
+    result = {
         'address': row.get('full_street_line', row.get('street', '')),
-        'city': row.get('city', ''),
-        'state': row.get('state', ''),
+        'city': city_name,
+        'state': state_code,
         'zip': row.get('zip_code', ''),
         'price': int(price) if pd.notna(price) else None,
         'beds': int(row['beds']) if pd.notna(row.get('beds')) else None,
@@ -560,6 +622,7 @@ def enrich_listing(listing: dict, session: Session = None) -> dict:
         'lon': float(lon) if pd.notna(lon) else None,
         'url': row.get('property_url', ''),
         'flags': '|'.join(flags) if flags else '',
+        'listing_type': listing_type,
         'district': district,
         'district_grades': district_grades,
         'district_hs': district_hs,
@@ -568,9 +631,6 @@ def enrich_listing(listing: dict, session: Session = None) -> dict:
         'elem_school': elem_school,
         'elem_best': elem_best,
         'elem_source': elem_source,
-        # Shown verbatim. 'zoned'/'district-sole' are exact; 'district-min' is a
-        # guaranteed floor across the district's schools; anything else is a
-        # rough area average and should not be trusted without checking.
         'elem_confirm': _source_note(elem_source, elem, elem_best, elem_unrated),
         'mid': mid,
         'mid_school': mid_school,
@@ -586,6 +646,23 @@ def enrich_listing(listing: dict, session: Session = None) -> dict:
         'top_rating': top_rating,
         'school_count': school_count,
     }
+
+    if listing_type == 'for_sale' and pd.notna(price):
+        hoa = row.get('hoa_fee', 0)
+        hoa = float(hoa) if pd.notna(hoa) else 0
+        mc = monthly_cost(float(price), city_name, state_code,
+                          rate=mortgage_rate, down_pct=down_pct, hoa=hoa)
+        result.update({
+            'monthly': mc['total'],
+            'monthly_mortgage': mc['mortgage'],
+            'monthly_tax': mc['tax'],
+            'monthly_hoa': mc['hoa'],
+            'tax_rate': mc['tax_rate_per_1000'],
+            'tax_source': mc['tax_source'],
+            'hoa_fee': round(hoa),
+        })
+
+    return result
 
 
 # ---------------------------------------------------------------------------
