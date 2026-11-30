@@ -32,6 +32,7 @@ you're looking at. See [how the rating works](docs/rating-resolution.md).
 
 ```bash
 python scripts/setup_state.py --state MA    # build the data (once per state)
+systemctl --user start podman.socket        # podman hosts only
 docker compose up -d                        # web UI at http://localhost:8501
 ```
 
@@ -134,8 +135,6 @@ docs/               Deep dives (see below)
 | [Zone inference](docs/zone-inference.md) | Voronoi validation, MLS sampling, inferred zone polygons |
 | [Massachusetts](docs/state-MA.md) | MCAS calibration, accuracy vs GreatSchools, coverage |
 
-Implementation plans: `docs/mcas-first-foss-plan.md`, `docs/inferred-zones-plan.md`
-
 ## Adding a state
 
 The pipeline is state-agnostic except for the rating source. To add a state:
@@ -146,7 +145,9 @@ The pipeline is state-agnostic except for the rating source. To add a state:
 4. Add `docs/state-XX.md`.
 
 Everything else (boundaries, school directory, zones, classify) already works
-for all states.
+for all states. Rhode Island is an example: without a state test score script,
+a free RI build has zones and districts but no ratings, and only
+`--non-free` gives it ratings.
 
 ## License
 

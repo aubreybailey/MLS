@@ -14,13 +14,26 @@ GreatSchools ratings once into `school_ratings`, for personal use. The author's
 own deployment (mls.k8s.dnavinci.com) runs a `--non-free` build. Licensed
 CC BY-NC-SA 4.0.
 
-## Production: the homecloud k8s cluster
+## Built states
 
-The live app is **https://mls.k8s.dnavinci.com** (since 2026-11-15), run by
-Argo CD from `~/code/terraform_homecloud`. Do NOT `docker compose up` the local
-stack as "the app" — it's retired. Full procedure:
-`~/code/terraform_homecloud/docs/deploying-apps.md`.
+- **MA**: `--non-free` (GreatSchools, MCAS gap-fill, SABS zones, zone samples).
+- **RI**: `--non-free` ratings + SABS zones (built 2026-11-29). There is no RI
+  state-test script yet, so a free RI build has zones but no ratings.
 
+## Where it runs
+
+The **local PC is canonical**: `cache/schools.db` and `data/` here are the
+master copy, and data builds run here. A copy runs on the homecloud k8s
+cluster at **https://mls.k8s.dnavinci.com** (Argo CD from
+`~/code/terraform_homecloud`), which the author treats as experimental.
+Procedure: `~/code/terraform_homecloud/docs/deploying-apps.md`.
+
+- Moving data: `data/` is read-only in the web pod. Ship a rebuilt `data/*.gpkg`
+  via a throwaway pod mounting PVC `mls` (`kubectl cp` to `.new`, then `mv`),
+  then delete the web pod so it reopens the file. After any change made to the
+  cluster's `schools.db`, pull it back down (sqlite `.backup` in the pod →
+  `kubectl cp` → replace the local file, keeping a dated `.bak`).
+- The cluster volume is backed up nightly at 03:30 ET to Garage bucket `mls`.
 - Manifests: `terraform_homecloud/deploy/config/mls/mls.yaml` (web Deployment,
   daily 08:00 ET `notify` CronJob, one PVC with `data/` `cache/` `notify/`,
   ConfigMap env incl. `NTFY_SERVER=http://192.168.1.4:2586`).
@@ -28,13 +41,13 @@ stack as "the app" — it's retired. Full procedure:
   ```bash
   podman build -t 192.168.1.2:30500/mls:YYYY-MM-DD .
   podman push --tls-verify=false 192.168.1.2:30500/mls:YYYY-MM-DD
-  # then bump BOTH image: lines in mls.yaml, commit + push homecloud (Gitea)
+  # then bump all three image: lines in mls.yaml, commit + push homecloud (Gitea)
   ```
 - Inspect: `export KUBECONFIG=~/code/terraform_homecloud/.kube/config;
   kubectl -n mls get pods; kubectl -n mls logs deploy/web`
 - Config changes go through Git; Argo reverts manual `kubectl` edits.
 
-## Commands (local dev/test only)
+## Commands (local)
 
 ```bash
 docker compose build web cli          # REQUIRED after any code change (local images)

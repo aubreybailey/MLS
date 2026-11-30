@@ -119,8 +119,6 @@ metadata even though it produces no zone sample.
    district boundary).
 5. **Validate**: Compare against SABS holdout districts.
 
-See `docs/inferred-zones-plan.md` for the full implementation plan.
-
 ### Provenance
 
 The school assignment field in MLS listings is a factual statement about
